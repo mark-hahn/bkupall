@@ -1,0 +1,234 @@
+#!/usr/bin/env bash
+#
+# Deploy bkupall on hahnca.com, doing only what changed. `./run` (claude3's Run
+# button) calls this. Safe to run at any time: it also starts bkupall if it is
+# down, and refuses to restart it while a backup is in flight.
+#
+#     ./deploy
+#
+# Targets, each with the files that feed it:
+#
+#   deps            node_modules/, via npm ci (falling back to npm install if
+#                   package-lock.json is out of sync with package.json)
+#   cli             /usr/local/bin/bkupall -> ./cli.js (executable + smoke test)
+#   bkupall         pm2 daemon "bkupall" (index.js via ecosystem.config.js),
+#                   deleted and started fresh so ecosystem changes take effect
+#
+# Nothing to deploy for: restore/, restore-mlap/, find-sys-size (run directly
+# from disk), restic-cred.txt (read per backup run), backup.js (unused), docs.
+#
+# Each target's hash is recorded in .deploy-state/<target> only after its step
+# succeeds and is checked. A target whose hash matches and whose check passes
+# is skipped. Syntax and in-flight backup checks run before anything is changed.
+#
+# Logs: pm2 logs bkupall  (also ./backupall.log)
+
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")"
+trap 'echo; echo "====== ENDED ======"' EXIT
+
+DIR=$(pwd)
+APP=bkupall
+STATE=.deploy-state
+CLI_LINK=/usr/local/bin/bkupall
+MAILTRAP_TOKEN=/root/dev/apps/mailit/mailtrap-token.txt
+
+DEPS_IN=(package.json package-lock.json)
+CLI_IN=(cli.js state.js mailer.js)
+BKUPALL_IN=(index.js restic-bkup.js mailer.js state.js ecosystem.config.js)
+STAMP_PATHS=(
+  package.json
+  package-lock.json
+  index.js
+  restic-bkup.js
+  mailer.js
+  state.js
+  ecosystem.config.js
+  cli.js
+)
+
+info() { printf '   %s\n' "$*"; }
+die()  { printf '!! %s\n' "$*"; exit 1; }
+# pm2 nags with >>>> lines when its daemon is older than the CLI
+quiet_pm2() { grep -vE '^>>>>|^\s*$' || true; }
+
+hashed()   { find "$@" -type f -print0 | sort -z | xargs -0 sha1sum | sha1sum | cut -c1-12; }
+recorded() { cat "$STATE/$1" 2>/dev/null || true; }
+record()   { mkdir -p "$STATE"; echo "$2" > "$STATE/$1"; }
+
+declare -A NEW
+compute() {
+  NEW[deps]=$(hashed "${DEPS_IN[@]}")
+  NEW[cli]=$({ hashed "${CLI_IN[@]}"; echo "${NEW[deps]}"; } | sha1sum | cut -c1-12)
+  NEW[bkupall]=$({ hashed "${BKUPALL_IN[@]}"; echo "${NEW[deps]}"; } | sha1sum | cut -c1-12)
+}
+
+command -v node >/dev/null || die 'node is not on PATH'
+command -v npm  >/dev/null || die 'npm is not on PATH'
+command -v pm2  >/dev/null || die 'pm2 is not on PATH'
+
+# ---------------------------------------------------------------- what is due
+
+deps_ok() { [ -d node_modules ] && npm ls --depth=0 >/dev/null 2>&1; }
+cli_ok()  { [ -x "$DIR/cli.js" ] && [ "$(readlink -f "$CLI_LINK" 2>/dev/null || true)" = "$DIR/cli.js" ]; }
+
+# status pid restarts
+pm2_state() {
+  pm2 jlist 2>/dev/null | node -e '
+    const raw = require("fs").readFileSync(0, "utf8");
+    const i = raw.indexOf("[");
+    const list = i >= 0 ? JSON.parse(raw.slice(i)) : [];
+    const p = list.find(x => x.name === "bkupall");
+    const e = p ? p.pm2_env : null;
+    console.log(e ? e.status : "missing", p ? p.pid : 0, e ? e.restart_time : 0);'
+}
+
+# An active backup spawns long-running child processes (ionice/nice/rsync/restic).
+# Wait 1s on a hit so a brief pgrep poll during waitForBackupDiskIdle does not false-trigger.
+backup_in_flight() {
+  local pid=$1
+  [ "$pid" -gt 0 ] 2>/dev/null || return 1
+  pgrep -P "$pid" >/dev/null 2>&1 || return 1
+  sleep 1
+  pgrep -P "$pid" >/dev/null 2>&1
+}
+
+compute
+read -r cur_status cur_pid cur_restarts < <(pm2_state)
+
+why() {
+  local t=$1 old
+  old=$(recorded "$t")
+  if [ -z "$old" ]; then echo "first deploy"; return; fi
+  if [ "$old" != "${NEW[$t]}" ]; then echo "changed, $old -> ${NEW[$t]}"; return; fi
+  case $t in
+    deps)    deps_ok || echo "node_modules missing or incomplete" ;;
+    cli)     cli_ok  || echo "$CLI_LINK missing or wrong target, or cli.js not executable" ;;
+    bkupall) [ "$cur_status" = online ] || echo "$cur_status, starting it" ;;
+  esac
+}
+
+DUE=()
+for t in deps cli bkupall; do
+  w=$(why "$t")
+  if [ -z "$w" ]; then echo "== $t: up to date (${NEW[$t]})"
+  else echo "== $t: $w"; DUE+=("$t"); fi
+done
+due() { local t; for t in "${DUE[@]}"; do [ "$t" = "$1" ] && return 0; done; return 1; }
+
+# If deps will actually run npm (not merely record an already-complete first deploy),
+# cli and bkupall must also be verified/restarted after node_modules changes.
+deps_needs_install=0
+if due deps && { [ -n "$(recorded deps)" ] || ! deps_ok; }; then
+  deps_needs_install=1
+  due cli     || DUE+=(cli)
+  due bkupall || DUE+=(bkupall)
+fi
+
+# ---------------------------------------------------------------- checks
+
+js_check() {
+  local f out
+  for f in "$@"; do
+    out=$(node --check "$f" 2>&1) ||
+      { printf '%s\n' "$out" | sed 's/^/     /'; die "syntax error in $f -- nothing was changed"; }
+  done
+}
+
+if [ ${#DUE[@]} -gt 0 ]; then
+  if due bkupall; then
+    js_check "${BKUPALL_IN[@]}"
+  fi
+  if due cli; then
+    js_check cli.js
+    if ! due bkupall; then
+      js_check state.js mailer.js
+    fi
+  fi
+  if due cli || due bkupall; then
+    [ -r "$MAILTRAP_TOKEN" ] || die "mailtrap token missing or unreadable: $MAILTRAP_TOKEN -- nothing was changed"
+  fi
+  if due bkupall && [ "$cur_status" = online ] && backup_in_flight "$cur_pid"; then
+    ps -o pid=,args= --ppid "$cur_pid" 2>/dev/null | sed 's/^/     /' || true
+    die "$APP: a backup is currently in flight (pid $cur_pid) -- wait for it to finish and press Run again"
+  fi
+  info 'checks pass'
+fi
+
+# ---------------------------------------------------------------- deps
+
+if due deps; then
+  if [ "$deps_needs_install" = 1 ]; then
+    lock_before=$(sha1sum package-lock.json 2>/dev/null | awk '{print $1}' || true)
+    if [ -f package-lock.json ]; then
+      info "npm ci (node $(node -v))"
+      rc=0
+      out=$(npm ci --no-audit --no-fund 2>&1) || rc=$?
+      if [ "$rc" -ne 0 ]; then
+        if printf '%s\n' "$out" | grep -qiE 'EUSAGE|not in sync|Invalid:'; then
+          info 'package-lock.json is out of sync with package.json -- running npm install'
+          out=$(npm install --no-audit --no-fund 2>&1) ||
+            { printf '%s\n' "$out" | tail -15 | sed 's/^/     /'; die 'deps: npm install failed'; }
+        else
+          printf '%s\n' "$out" | tail -15 | sed 's/^/     /'
+          die 'deps: npm ci failed'
+        fi
+      fi
+    else
+      info "npm install (node $(node -v))"
+      out=$(npm install --no-audit --no-fund 2>&1) ||
+        { printf '%s\n' "$out" | tail -15 | sed 's/^/     /'; die 'deps: npm install failed'; }
+    fi
+    lock_after=$(sha1sum package-lock.json 2>/dev/null | awk '{print $1}' || true)
+    if [ "$lock_before" != "$lock_after" ]; then
+      compute   # package-lock.json changed, which feeds every hash
+      echo "== sources frozen $(date +%s%3N)"
+    fi
+    deps_ok || die 'deps: npm ls still reports missing or invalid dependencies'
+    record deps "${NEW[deps]}"
+    info "deps installed (${NEW[deps]})"
+  else
+    record deps "${NEW[deps]}"
+    info "deps already installed, recorded (${NEW[deps]})"
+  fi
+fi
+
+# ---------------------------------------------------------------- cli
+
+if due cli; then
+  [ -x "$DIR/cli.js" ] || chmod +x "$DIR/cli.js"
+  if [ "$(readlink -f "$CLI_LINK" 2>/dev/null || true)" != "$DIR/cli.js" ]; then
+    ln -sfn "$DIR/cli.js" "$CLI_LINK"
+  fi
+  cli_ok || die "cli: $CLI_LINK does not point to executable $DIR/cli.js"
+  out=$("$CLI_LINK" 2>&1) ||
+    { printf '%s\n' "$out" | tail -15 | sed 's/^/     /'; die "cli: $CLI_LINK status check failed"; }
+  record cli "${NEW[cli]}"
+  info "cli ok ($CLI_LINK -> $DIR/cli.js)"
+fi
+
+# ---------------------------------------------------------------- bkupall
+
+if due bkupall; then
+  info "pm2: starting $APP fresh from ecosystem.config.js"
+  pm2 delete "$APP" >/dev/null 2>&1 || true
+  out=$(pm2 start ecosystem.config.js 2>&1) ||
+    { printf '%s\n' "$out" | quiet_pm2 | tail -20 | sed 's/^/     /'; die "$APP: pm2 start ecosystem.config.js failed"; }
+  pm2 save >/dev/null 2>&1 || die "$APP: pm2 save failed"
+
+  # Wait briefly so any startup crash shows up as non-online or restarts > 0.
+  sleep 4
+  read -r status pid restarts < <(pm2_state)
+  if [ "$status" != online ] || [ "$restarts" != 0 ] || ! [ "$pid" -gt 0 ] 2>/dev/null ||
+     { [ "$cur_status" = online ] && [ "$pid" = "$cur_pid" ]; } || ! kill -0 "$pid" 2>/dev/null; then
+    pm2 logs "$APP" --nostream --lines 25 2>&1 | quiet_pm2 | sed 's/^/     /' || true
+    die "$APP is $status (pid $pid) after $restarts restarts (pm2 logs $APP above)"
+  fi
+  record bkupall "${NEW[bkupall]}"
+  info "$APP online, pid $pid (${NEW[bkupall]})"
+fi
+
+# ---------------------------------------------------------------- stamp
+
+printf '%s\n' "${STAMP_PATHS[@]}" > .deployed
+if [ ${#DUE[@]} -eq 0 ]; then echo '== everything is up to date'; else echo "== deployed: ${DUE[*]}"; fi

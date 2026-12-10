@@ -12,6 +12,7 @@
 | `backup.js` | Old all-rsync version. Nothing loads it. |
 | `restore/`, `restore-mlap/` | Bash scripts to list and mount snapshots of the `sys` repo and the laptop repo (`/mnt/media/backup/mlap`, host `mlap3`, tag `automated`). The two `mount` scripts are near-copies; change both together. |
 | `restic-debug.md` | How to inspect the repo read-only (`--no-lock`). |
+| `run`, `deploy` | claude3 Run-button entry point (`./run` execs `./deploy`). |
 
 ## Backup flow
 
@@ -25,6 +26,20 @@ cron tick → `doBackup`. If stopped, it sends a BLOCKED email. Otherwise `runBa
 
 The rsyncs and `restic backup` run under `ionice -c3` as well as `nice`. `nice` is CPU only, and at
 normal I/O priority they competed with nginx for the USB media disk while a video played.
+
+## Deploy
+
+`./run` (claude3's Run button) execs `./deploy`. Three hash-tracked targets (state in
+`.deploy-state/`, stamp in `.deployed`, both gitignored):
+
+- `deps` — `node_modules/` from `package.json` + `package-lock.json` (`npm ci`, falling back to `npm install` if out of sync; first deploy only records if `npm ls` already passes).
+- `cli` — ensures `cli.js` is executable, `/usr/local/bin/bkupall` links to it, and smoke-tests `bkupall` (status only, no email).
+- `bkupall` — `pm2 delete` + `pm2 start ecosystem.config.js` + `pm2 save`, then verifies `online` with 0 restarts after 4 s.
+
+Before touching anything, `./deploy` syntax-checks due JS files, checks the Mailtrap token file,
+and refuses to restart `bkupall` if the running daemon has child processes (an in-flight backup).
+`restore/`, `restore-mlap/`, `find-sys-size`, `restic-cred.txt`, `backup.js` and docs are not in
+`.deployed` and need no deploy.
 
 ## Logs
 

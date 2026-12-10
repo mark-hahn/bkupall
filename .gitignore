@@ -1,3 +1,5 @@
 node_modules/
 state.json
 *.log
+.deployed
+.deploy-state/
